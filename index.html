@@ -56,7 +56,20 @@ h1 { font-family: var(--display); font-weight: 800; font-size: clamp(2.6rem, 7.2
 .dek { font-size: clamp(1.1rem, 2.3vw, 1.32rem); line-height: 1.55; color: var(--ink-2); max-width: 40em; margin: 0 0 8px; }
 h2 { font-family: var(--display); font-weight: 700; font-size: clamp(1.5rem, 3.4vw, 1.95rem); line-height: 1.15; letter-spacing: -0.012em; margin: 2.6em 0 .7em; text-wrap: balance; }
 h2 .kicker { display: block; font-family: var(--mono); font-weight: 400; font-size: 12.5px; letter-spacing: .09em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 10px; }
-.hero { max-width: 920px; margin: 0 auto 8px; }
+.hero { max-width: 920px; margin: 40px auto 8px; }
+.brief { max-width: 920px; margin: 36px auto 8px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 2px solid var(--ink); border-bottom: 1px solid var(--rule); }
+.brief section { min-width: 0; padding: 18px 22px 22px 0; }
+.brief section + section { border-left: 1px solid var(--rule); padding-left: 22px; }
+.brief section:last-child { padding-right: 0; }
+.brief h3 { font-family: var(--mono); font-weight: 500; font-size: 12px; letter-spacing: .09em; text-transform: uppercase; color: var(--ink-3); margin: 0 0 10px; }
+.brief p, .brief li { font-family: var(--display); font-size: 1rem; line-height: 1.5; color: var(--ink); margin: 0; }
+.brief ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.brief strong { font-weight: 700; }
+@media (max-width: 760px) {
+  .brief { grid-template-columns: minmax(0, 1fr); }
+  .brief section { padding: 16px 0 18px; }
+  .brief section + section { border-left: 0; border-top: 1px solid var(--rule); padding-left: 0; }
+}
 
 figure { margin: 44px auto; max-width: 920px; }
 figure.narrow { max-width: 720px; }
@@ -162,6 +175,25 @@ footer { max-width: 660px; margin: 64px auto 0; border-top: 1px solid var(--rule
     <h1>Letting tokens leave early</h1>
     <p class="dek">Looped language models can spend less thought on easy words. Until now, serving systems either ignored that or bent the model to use it. We built an engine that takes the shortcut exactly, and it serves these models up to two and a half times faster.</p>
   </header>
+
+  <div class="brief" aria-label="In brief">
+    <section>
+      <h3>The problem</h3>
+      <p>Looped language models run the same layers several times for each word and can stop early on easy words. That should make them faster to serve. But a word that stops early leaves gaps in the model's memory that later words still need. Today's serving systems either give up on early exit or patch the gaps with copies, which makes the model less accurate.</p>
+    </section>
+    <section>
+      <h3>The results</h3>
+      <ul>
+        <li><strong>Up to 2.5&times; faster</strong> than vLLM on long reasoning answers, and 1.2 to 1.5&times; faster from early exit alone.</li>
+        <li><strong>Same accuracy as the model</strong>: no benchmark drops by more than a point. Patching with copies loses up to 4.7 points.</li>
+        <li><strong>8 seconds instead of 21</strong> for the median request on a busy chat service.</li>
+      </ul>
+    </section>
+    <section>
+      <h3>The takeaway</h3>
+      <p>You don't have to trade accuracy for speed. When an AI model generates text, the GPU's arithmetic sits mostly idle while it waits on memory. The exact work that fills the gaps fits into that idle time, so shortcuts that change the model aren't needed.</p>
+    </section>
+  </div>
 
   <figure class="hero">
     <div class="panel">
