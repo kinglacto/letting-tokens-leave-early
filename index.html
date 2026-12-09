@@ -1,0 +1,618 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="How we made early exit in looped language models fast and exact: holes in the KV cache, lazy backfill, depth speculation, and what it buys.">
+<meta property="og:title" content="Letting tokens leave early">
+<meta property="og:description" content="How we made early exit in looped language models fast and exact: holes in the KV cache, lazy backfill, depth speculation, and what it buys.">
+<meta property="og:type" content="article">
+<meta name="color-scheme" content="light dark">
+<title>Letting Tokens Leave Early</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Schibsted+Grotesk:wght@500;600;700;800&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&display=swap">
+<style>
+/* Layout: one reading column (~650px); figures break out to ~920px. The (position x pass) grid of the KV cache is the recurring motif. */
+:root {
+  --bg: #F3F6F8; --surface: #FFFFFF; --ink: #13212B; --ink-2: #45555F; --ink-3: #74838D; --rule: #D9E1E6;
+  --l1: #D4E9EE; --l2: #8CC7D4; --l3: #3A97AC; --l4: #0E5F73;
+  --on-l1: #0E3F4C; --on-l2: #0B3440; --on-l3: #FFFFFF; --on-l4: #FFFFFF;
+  --empty: #E6ECEF; --hole: #D04A33; --debt: #E9A23B; --on-debt: #3A2504;
+  --base: #9AA3AB; --ours: #00809A; --ours-2: #0E5F73; --amber: #C26F0A;
+  --display: "Schibsted Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --body: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0F181E; --surface: #16212A; --ink: #E5ECF0; --ink-2: #A8B6BF; --ink-3: #7D8C96; --rule: #26343E;
+    --l1: #1E3B45; --l2: #24606F; --l3: #2F8EA4; --l4: #79C9DA;
+    --on-l1: #CFE3E8; --on-l2: #E5F3F6; --on-l3: #FFFFFF; --on-l4: #0B2730;
+    --empty: #1B2730; --hole: #F0765E; --debt: #D7952F; --on-debt: #241602;
+    --base: #56616B; --ours: #2A9CB4; --ours-2: #79C9DA; --amber: #C27A16;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0F181E; --surface: #16212A; --ink: #E5ECF0; --ink-2: #A8B6BF; --ink-3: #7D8C96; --rule: #26343E;
+  --l1: #1E3B45; --l2: #24606F; --l3: #2F8EA4; --l4: #79C9DA;
+  --on-l1: #CFE3E8; --on-l2: #E5F3F6; --on-l3: #FFFFFF; --on-l4: #0B2730;
+  --empty: #1B2730; --hole: #F0765E; --debt: #D7952F; --on-debt: #241602;
+  --base: #56616B; --ours: #2A9CB4; --ours-2: #79C9DA; --amber: #C27A16;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--ink); font-family: var(--body); font-size: 19px; line-height: 1.68; -webkit-font-smoothing: antialiased; }
+.page { max-width: 1000px; margin: 0 auto; padding-inline: 20px; padding-block: 56px 96px; }
+.prose { max-width: 660px; margin-inline: auto; }
+.prose p { margin: 0 0 1.15em; }
+.prose em { font-style: italic; }
+a { color: var(--ours); }
+
+.eyebrow { font-family: var(--mono); font-size: 12.5px; letter-spacing: .09em; text-transform: uppercase; color: var(--ink-3); margin: 0 0 18px; }
+h1 { font-family: var(--display); font-weight: 800; font-size: clamp(2.6rem, 7.2vw, 4.6rem); line-height: 1.0; letter-spacing: -0.025em; margin: 0 0 24px; text-wrap: balance; max-width: 13ch; }
+.dek { font-size: clamp(1.1rem, 2.3vw, 1.32rem); line-height: 1.55; color: var(--ink-2); max-width: 40em; margin: 0 0 8px; }
+h2 { font-family: var(--display); font-weight: 700; font-size: clamp(1.5rem, 3.4vw, 1.95rem); line-height: 1.15; letter-spacing: -0.012em; margin: 2.6em 0 .7em; text-wrap: balance; }
+h2 .kicker { display: block; font-family: var(--mono); font-weight: 400; font-size: 12.5px; letter-spacing: .09em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 10px; }
+.hero { max-width: 920px; margin: 0 auto 8px; }
+
+figure { margin: 44px auto; max-width: 920px; }
+figure.narrow { max-width: 720px; }
+.fig-title { font-family: var(--display); font-weight: 700; font-size: 1.02rem; margin: 0 0 4px; }
+.fig-sub { font-family: var(--display); font-size: .88rem; color: var(--ink-3); margin: 0 0 18px; }
+figcaption { font-family: var(--display); font-size: .9rem; line-height: 1.5; color: var(--ink-2); margin-top: 16px; max-width: 660px; }
+.panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 26px 26px 22px; }
+.scroll-x { overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 4px; }
+
+/* KV grid */
+.kv { display: grid; gap: 5px; align-items: center; width: max-content; }
+.kv .rl { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); padding-right: 8px; text-align: right; white-space: nowrap; }
+.kv .cl { font-family: var(--mono); font-size: 12px; color: var(--ink-2); text-align: center; padding-top: 4px; white-space: nowrap; }
+.cell { height: 28px; border-radius: 4px; background: var(--empty); border: 1.5px solid transparent; transition: background-color .25s, box-shadow .25s, border-color .25s; }
+.cell.d1 { background: var(--l1); } .cell.d2 { background: var(--l2); } .cell.d3 { background: var(--l3); } .cell.d4 { background: var(--l4); }
+.cell.hole { background: transparent; border: 1.5px dashed var(--hole); }
+.cell.paid { background: var(--debt); }
+.cell.never { background: transparent; border: 1.5px dashed var(--ink-3); opacity: .75; }
+.cell.now { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ink); }
+.cell.paying { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--debt); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 8px 20px; font-family: var(--display); font-size: .86rem; color: var(--ink-2); margin-top: 18px; }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 18px; height: 13px; border-radius: 3px; display: inline-block; border: 1.5px solid transparent; }
+.sw.ramp { width: 44px; background: linear-gradient(90deg, var(--l1) 0 25%, var(--l2) 25% 50%, var(--l3) 50% 75%, var(--l4) 75%); }
+.sw.hole { border: 1.5px dashed var(--hole); }
+.sw.paid { background: var(--debt); }
+.sw.never { border: 1.5px dashed var(--ink-3); }
+.sw.draft { background: var(--l1); border: 1.5px dashed var(--ink-3); }
+
+/* Stepper */
+.stepper { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 28px; align-items: start; }
+.stepper .side { min-width: 0; }
+.stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; margin: 0 0 16px; }
+.stat .k { font-family: var(--mono); font-size: 11px; letter-spacing: .07em; text-transform: uppercase; color: var(--ink-3); }
+.stat .v { font-family: var(--display); font-weight: 700; font-size: 1.45rem; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.stat .v small { font-weight: 500; font-size: .8rem; color: var(--ink-3); }
+.narr { font-family: var(--display); font-size: .97rem; line-height: 1.5; color: var(--ink); min-height: 4.6em; border-top: 1px solid var(--rule); padding-top: 12px; margin: 0; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+button { font-family: var(--display); font-size: .9rem; font-weight: 600; color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 999px; padding: 7px 16px; cursor: pointer; }
+button:hover { border-color: var(--ink-3); }
+button.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+button:focus-visible { outline: 2px solid var(--ours); outline-offset: 2px; }
+.seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 999px; padding: 3px; gap: 2px; background: var(--surface); margin-bottom: 20px; flex-wrap: wrap; }
+.seg button { border: 0; padding: 6px 14px; background: transparent; color: var(--ink-2); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+
+/* Speculation grid */
+.spec .cell { display: flex; align-items: center; justify-content: center; font-family: var(--mono); font-size: 11px; font-weight: 500; height: 30px; }
+.spec .cell.d1 { color: var(--on-l1); border: 1.5px dashed var(--ink-3); }
+.spec .cell.d2 { color: var(--on-l2); } .spec .cell.d3 { color: var(--on-l3); } .spec .cell.d4 { color: var(--on-l4); }
+.spec .cell.blank { background: transparent; }
+.spec .out { font-family: var(--display); font-size: 11.5px; font-weight: 600; color: var(--ours); text-align: center; line-height: 1.2; }
+
+/* HTML bar charts */
+.bars { display: grid; gap: 16px; }
+.bar-row .lab { display: flex; justify-content: space-between; gap: 12px; font-family: var(--display); font-size: .93rem; color: var(--ink); margin-bottom: 6px; }
+.bar-row .lab .val { font-variant-numeric: tabular-nums; font-weight: 700; white-space: nowrap; }
+.bar-row .lab .note { color: var(--ink-3); font-weight: 500; }
+.track { position: relative; height: 16px; }
+.track .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 0 4px 4px 0; transition: width .5s cubic-bezier(.2,.7,.2,1); }
+.track .ref { position: absolute; top: -4px; bottom: -4px; width: 0; border-left: 1.5px dashed var(--ink-3); }
+.axis-note { font-family: var(--mono); font-size: 11px; color: var(--ink-3); margin-top: 12px; }
+
+/* SVG charts */
+.chart { position: relative; width: 100%; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart .grid line { stroke: var(--rule); stroke-width: 1; }
+.chart .tick { font-family: var(--mono); font-size: 11px; fill: var(--ink-3); }
+.chart .axlab { font-family: var(--display); font-size: 12.5px; fill: var(--ink-2); }
+.chart .ann { font-family: var(--display); font-size: 13px; fill: var(--ink); font-weight: 600; }
+.chart .ann2 { font-family: var(--display); font-size: 12.5px; fill: var(--ink-2); }
+.chart .band { fill: var(--l1); opacity: .6; }
+.chart .ln { fill: none; stroke-width: 2.25; stroke-linejoin: round; stroke-linecap: round; }
+.chart .dot { stroke: var(--surface); stroke-width: 2; }
+.chart .cross { stroke: var(--ink-3); stroke-width: 1; stroke-dasharray: 3 3; }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg); font-family: var(--display); font-size: 12.5px; line-height: 1.4; padding: 7px 10px; border-radius: 6px; white-space: nowrap; transform: translate(-50%, calc(-100% - 12px)); opacity: 0; transition: opacity .12s; z-index: 2; }
+.tip.on { opacity: 1; }
+.tip b { font-weight: 700; }
+
+.limits { list-style: none; padding: 0; margin: 0 0 1.2em; display: grid; gap: 18px; }
+.limits li { padding-left: 18px; border-left: 2px solid var(--rule); }
+.limits strong { font-family: var(--display); font-weight: 700; }
+.takeaway { font-size: 1.22rem; line-height: 1.55; }
+footer { max-width: 660px; margin: 64px auto 0; border-top: 1px solid var(--rule); padding-top: 20px; font-family: var(--display); font-size: .86rem; color: var(--ink-3); line-height: 1.55; }
+
+@media (max-width: 760px) {
+  body { font-size: 17.5px; }
+  .stepper { grid-template-columns: minmax(0, 1fr); }
+  .panel { padding: 18px 16px 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cell, .track .fill { transition: none; }
+}
+</style>
+
+<style>html{-webkit-text-size-adjust:100%}body{margin:0}img{max-width:100%}[hidden]{display:none!important}</style>
+</head>
+<body>
+<main class="page">
+  <header class="prose" style="max-width: 920px;">
+    <p class="eyebrow">Serving looped language models &middot; 10 min read</p>
+    <h1>Letting tokens leave early</h1>
+    <p class="dek">Looped language models can spend less thought on easy words. Until now, serving systems either ignored that or bent the model to use it. We built an engine that takes the shortcut exactly, and it serves these models up to two and a half times faster.</p>
+  </header>
+
+  <figure class="hero">
+    <div class="panel">
+      <div class="scroll-x"><div class="kv" id="heroGrid"></div></div>
+      <div class="legend">
+        <span><i class="sw ramp"></i>passes the token ran (1 to 4)</span>
+        <span><i class="sw hole"></i>a hole: never computed, because the token stopped early</span>
+      </div>
+    </div>
+    <figcaption>Each column is a token and each row is one pass through the model's shared layers. Hard tokens run all four passes; easy ones stop early and leave dashed holes in the model's memory, which later tokens will go looking for. (Illustrative exit pattern.)</figcaption>
+  </figure>
+
+  <article class="prose">
+    <h2><span class="kicker">The promise</span>A model that loops</h2>
+    <p>Most language models pass each token through their stack of layers once. A looped model has one stack and runs it several times, feeding each pass's output back in as the next pass's input. The model we worked with, Ouro-2.6B, has 48 layers and runs them up to four times for every token.</p>
+    <p>Looping lets a small model think longer, and it opens a second door. After every pass, a small exit gate judges whether the model is already sure of the next word. Easy tokens can stop after one or two passes; hard ones take all four. At the setting we use, the average token stops after 2.7 passes, and accuracy on the model's own benchmarks does not measurably move.</p>
+    <p>On paper, that is free speed. Running 2.7 passes instead of 4 should make generation up to 1.48 times faster. In practice, nobody was getting it.</p>
+
+    <h2><span class="kicker">The catch</span>The holes it leaves behind</h2>
+    <p>To write the next word, a model looks back at every word before it. It does this through a memory called the KV cache: each earlier token leaves a key and a value that later tokens can look up. A looped model keeps one of these entries per token <em>per pass</em>, because pass 3 of a new token looks at pass 3 of everything before it.</p>
+    <p>Now let a token stop after pass 2. Its pass-3 and pass-4 entries never get written. The next token that goes four passes deep looks for them and finds holes, the dashed cells in the picture above.</p>
+    <p>Serving systems have handled this in two ways. vLLM, the most widely used open-source engine, runs every token through every pass. There are no holes, and also no savings. Engines built for looped models fill the holes with stand-ins: they copy the last entry the token did compute, or keep one shared entry per token for all passes. Both are fast. Both quietly change what the model computes.</p>
+  </article>
+
+  <figure class="narrow">
+    <p class="fig-title">Accuracy on BIG-Bench Hard</p>
+    <p class="fig-sub">Percent of questions answered correctly, with tokens stopping early at the same setting</p>
+    <div class="bars" id="bbhBars"></div>
+    <figcaption>BIG-Bench Hard is a suite of multi-step reasoning tasks (6,511 questions). "Full model" runs every pass for every token. The other three let tokens stop early and differ only in how they handle the holes.</figcaption>
+  </figure>
+
+  <article class="prose">
+    <p>Copying the last entry costs almost four points on reasoning tasks, and sharing one entry wrecks the model. Yet copying is only 1.4 to 3% faster than computing the entries properly. The stand-ins buy very little speed for a lot of damage.</p>
+
+    <h2><span class="kicker">The observation</span>Why the right answer is cheap</h2>
+    <p>So why not compute the missing entries? It sounds expensive, since you would be running the very passes early exit was supposed to skip. Two facts about looped models make it cheap anyway.</p>
+    <p>First, every pass uses the same weights. A missing pass-3 entry is one more row pushed through layers the GPU is already running for other tokens.</p>
+    <p>Second, generating text is limited by memory traffic, and arithmetic is nearly idle. Every step, the GPU has to stream all five gigabytes of the model's weights out of memory. With a few dozen tokens in a step, the math finishes long before the weights arrive. Think of a bus that leaves on schedule whether it carries 32 passengers or 96. Extra riders cost almost nothing until the bus is full.</p>
+  </article>
+
+  <figure class="narrow">
+    <p class="fig-title">Time for one step through all 48 layers</p>
+    <p class="fig-sub">Milliseconds, by number of rows in the step (32 tokens plus extra rows)</p>
+    <div class="chart" id="rowsChart"></div>
+    <figcaption>Measured on one GPU with the model's real matrix shapes. Up to about a hundred rows the step time barely moves. Past that, the GPU runs out of spare arithmetic and time grows with every row.</figcaption>
+  </figure>
+
+  <article class="prose">
+    <h2><span class="kicker">The idea</span>Lazy backfill: pay debts only when asked</h2>
+    <p>Our engine treats every hole as a debt. For each request and each pass, it keeps one number: the first position still missing that pass. Tokens always run their passes in order, so the missing positions form one unbroken run, and four numbers per request describe all of its debt.</p>
+    <p>Debts are paid lazily. When a token is about to run pass 3, any earlier positions still missing pass 3 join it in the same step, in order, as one short sequence. They ride the bus that was leaving anyway, and the pass-3 memory is read once for all of them. Some debts are never paid at all: if no later token goes that deep, nobody reads the entry, so it is never computed. Depending on the setting, 16 to 50% of missing entries end up in that group.</p>
+  </article>
+
+  <figure>
+    <div class="panel">
+      <p class="fig-title">One request, step by step</p>
+      <p class="fig-sub">Eight positions of a single request. Press play to watch the debts appear and get paid.</p>
+      <div class="stepper">
+        <div class="scroll-x"><div class="kv" id="stepGrid"></div></div>
+        <div class="side">
+          <div class="stats">
+            <div class="stat"><div class="k">Step</div><div class="v" id="sStep">21 <small>of 21</small></div></div>
+            <div class="stat"><div class="k">At full depth</div><div class="v">32 <small>steps</small></div></div>
+            <div class="stat"><div class="k">Rows this step</div><div class="v" id="sRows">&ndash;</div></div>
+            <div class="stat"><div class="k">Holes filled</div><div class="v" id="sPaid">8</div></div>
+          </div>
+          <p class="narr" id="narr" aria-live="polite"></p>
+          <div class="controls">
+            <button class="primary" id="bPlay" type="button">Play from the start</button>
+            <button id="bStep" type="button">Next step</button>
+            <button id="bEnd" type="button">Show the end</button>
+          </div>
+        </div>
+      </div>
+      <div class="legend">
+        <span><i class="sw ramp"></i>computed on its own turn</span>
+        <span><i class="sw hole"></i>hole (owed)</span>
+        <span><i class="sw paid"></i>filled in later, exactly</span>
+        <span><i class="sw never"></i>never needed</span>
+      </div>
+    </div>
+    <figcaption>Schematic. Each step runs one pass of the current position, plus whatever that pass still owes from earlier positions. In a real step, the engine does this for a whole batch of requests at once.</figcaption>
+  </figure>
+
+  <article class="prose">
+    <p>To keep one large debt from slowing a whole step down, each step has a cap on extra rows. A debt that doesn't fit makes its token wait a step. With the caps we picked, that happens to about 1 token in 100.</p>
+
+    <h2><span class="kicker">The engine</span>Keeping the GPU busy</h2>
+    <p>Two engineering choices turn the idea into a fast engine. First, requests at different depths share one step. One request can be on its first pass while its neighbor is on its fourth, so a token that finished early never sits idle waiting for the slowest token in the batch.</p>
+    <p>Second, the whole step runs on the GPU as one recorded program, including the exit decisions, the debt bookkeeping, and the layout of the next step. Earlier versions asked Python what to do after every step, and the GPU sat idle 12.7% of the time waiting for the answer. Now it idles 0.3% of the time.</p>
+    <p>With 32 requests in flight, the engine reaches 95 to 97% of the speedup the exit rate allows. With early exit switched off, it runs as fast as vLLM, so every gain that follows comes from early exit and none from a faster engine.</p>
+
+    <h2><span class="kicker">The next wall</span>One word at a time</h2>
+    <p>Early exit makes every token cheaper, but tokens still come out strictly one after another. Position <em>p</em>+1 can't start until position <em>p</em> finishes all of its passes, because <em>p</em>+1 needs <em>p</em>'s word as its input.</p>
+    <p>Here a looped model offers a gift. Its first pass already guesses the final word correctly 95% of the time, and that pass runs anyway. So we use the first-pass guess as a draft and start the next position right away. A request now moves forward one position every step, running only pass 1.</p>
+    <p>The drafts are checked in small windows. Every two drafted positions form a window that runs its remaining passes together, one pass per step, while drafting carries on in the same step. When a position's exit gate fires, its real word is compared with its draft, and matches are released in order. At the first mismatch, the real word is released, everything after it is thrown away, and drafting restarts from the correct word. The text that comes out is exactly what the model would have written without guessing.</p>
+  </article>
+
+  <figure>
+    <div class="panel">
+      <p class="fig-title">Drafting and checking at the same time</p>
+      <p class="fig-sub">One request, windows of two positions. Each column is one step.</p>
+      <div class="scroll-x"><div class="kv spec" id="specGrid"></div></div>
+      <div class="legend">
+        <span><i class="sw draft"></i>pass 1: a draft guess, one new position per step</span>
+        <span><i class="sw" style="background: linear-gradient(90deg, var(--l2) 0 33%, var(--l3) 33% 66%, var(--l4) 66%);width:36px"></i>passes 2 to 4: checking a window</span>
+      </div>
+    </div>
+    <figcaption>In step 5 the request drafts position 14, finishes checking positions 10 and 11, and starts checking 12 and 13, all in one step. Positions whose gate fires early drop out of the check sooner than shown here.</figcaption>
+  </figure>
+
+  <article class="prose">
+    <p>Overlapping the checks with new drafts, instead of checking one window after another, makes long answers 29% faster.</p>
+
+    <h2><span class="kicker">The result</span>Putting it together</h2>
+  </article>
+
+  <figure class="narrow">
+    <p class="fig-title">Speed relative to vLLM on the same GPU</p>
+    <p class="fig-sub">End-to-end output speed, including reading the prompt. Higher is better.</p>
+    <div class="seg" role="group" aria-label="Workload">
+      <button type="button" id="wLong" aria-pressed="true">Long reasoning answers</button>
+      <button type="button" id="wShort" aria-pressed="false">Short answers</button>
+    </div>
+    <div class="bars" id="speedBars"></div>
+    <figcaption id="speedCap"></figcaption>
+  </figure>
+
+  <article class="prose">
+    <p>Long reasoning answers gain the most. Early exit alone makes them 1.46 times faster than vLLM, and speculation lifts that to 2.51 times. Short answers gain less, because reading the prompt takes a bigger share of their time and early exit doesn't shorten it. The gains held on all five GPU types we tried: with speculation, long answers ran 1.98 to 2.65 times faster than vLLM.</p>
+
+    <h2><span class="kicker">The experience</span>What a user would feel</h2>
+    <p>Throughput is an average, and people feel the wait. So we sent chat requests to one GPU at random times, the way a real service receives them, and measured how long each one took to finish.</p>
+  </article>
+
+  <figure class="narrow">
+    <p class="fig-title">Median time to finish a chat request</p>
+    <p class="fig-sub">Seconds, as requests arrive faster. Lower is better.</p>
+    <div class="chart" id="latChart"></div>
+    <figcaption>Chat requests with long answers, arriving at random times; at most 8 served at once on one GPU. Hover or tap the chart for exact values.</figcaption>
+  </figure>
+
+  <article class="prose">
+    <p>At half a request per second, vLLM is already overloaded. Its median request takes 20.6 seconds, and 8.2 of those pass before the first word appears. With early exit, the same request finishes in 8.0 seconds and its first word arrives in a third of a second. The highest load the GPU can sustain rises 1.7 times.</p>
+
+    <h2><span class="kicker">Scaling out</span>A trick only loops allow</h2>
+    <p>Large services often read prompts on one GPU and generate answers on another. Our engine streams the prompt's memory over pass by pass, so only the last pass's transfer is ever waited on. Looped models also allow an extra trick. If the answer's first word already exits by pass 3, generation can start before the prompt's last pass is done; that pass is filled in afterwards, before any token reads it. This cuts the wait for the first word by about 25%, with no loss in throughput.</p>
+
+    <h2><span class="kicker">The limits</span>What it doesn't solve</h2>
+    <ul class="limits">
+      <li><strong>Memory.</strong> Exactness means keeping an entry for every pass, four times the memory of an ordinary model of the same depth. That limits how many requests fit at once.</li>
+      <li><strong>Spare room.</strong> Backfill is free only while steps are bound by memory traffic, and very large batches leave no room. Now and then a token also waits on a big debt, so the longest pause between two words can exceed vLLM's.</li>
+      <li><strong>Good guesses.</strong> Speculation pays off because the first pass is usually right. A model whose early guesses were often wrong would throw away more work.</li>
+    </ul>
+
+    <h2><span class="kicker">The takeaway</span>Exact was cheap all along</h2>
+    <p class="takeaway">Approximate shortcuts look tempting because they are a little faster. For looped models they turn out to be unnecessary: the exact computation fits into time the GPU was already spending.</p>
+    <p>The same engine carried over to four other looped models, which ran up to 1.38 times faster with their own default exit rules. Early exit in looped models doesn't have to trade accuracy for speed.</p>
+  </article>
+
+  <footer>
+    About the numbers: Ouro-2.6B, and its reasoning variant for long answers, with greedy decoding. Speeds are end-to-end measurements against vLLM on the same GPU; accuracy covers the nine benchmarks of the Ouro paper. The grids on this page are schematic illustrations.
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  var R = 4;
+
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+  // ---- Hero grid (illustrative exit pattern) ----
+  (function hero() {
+    var words = ["The", "capital", "of", "France", "is", "Paris", ",", "a", "city", "of", "light", "."];
+    var exits = [2, 4, 1, 3, 1, 4, 1, 2, 3, 1, 4, 1];
+    var g = document.getElementById("heroGrid");
+    g.style.gridTemplateColumns = "auto repeat(" + words.length + ", minmax(46px, 1fr))";
+    for (var r = R; r >= 1; r--) {
+      g.appendChild(el("div", "rl", "pass " + r));
+      for (var i = 0; i < words.length; i++) g.appendChild(el("div", "cell " + (r <= exits[i] ? "d" + r : "hole")));
+    }
+    g.appendChild(el("div", "rl", ""));
+    for (var j = 0; j < words.length; j++) g.appendChild(el("div", "cl", words[j]));
+  })();
+
+  // ---- BBH bars ----
+  (function bbh() {
+    var rows = [
+      { name: "Full model", note: "every pass, every token", v: 80.3, c: "var(--base)" },
+      { name: "Exact early exit", note: "our engine", v: 80.4, c: "var(--ours)" },
+      { name: "Copied entries", note: "fill holes with the last pass", v: 76.5, c: "var(--hole)" },
+      { name: "One shared entry", note: "one entry for all passes", v: 16.5, c: "var(--hole)" }
+    ];
+    var box = document.getElementById("bbhBars");
+    rows.forEach(function (d) {
+      var row = el("div", "bar-row");
+      var lab = el("div", "lab");
+      var left = el("span"); left.appendChild(document.createTextNode(d.name + " ")); left.appendChild(el("span", "note", "· " + d.note));
+      lab.appendChild(left); lab.appendChild(el("span", "val", d.v.toFixed(1) + "%"));
+      var tr = el("div", "track"); var f = el("div", "fill"); f.style.width = d.v + "%"; f.style.background = d.c;
+      tr.appendChild(f); row.appendChild(lab); row.appendChild(tr); box.appendChild(row);
+    });
+    var ax = el("div", "axis-note", "Bars span 0 to 100%."); box.appendChild(ax);
+  })();
+
+  // ---- Speed bars with workload toggle ----
+  (function speed() {
+    var data = {
+      long: { rows: [1.00, 1.03, 1.46, 2.51], cap: "Ouro-2.6B-Thinking answering grade-school math questions, about 700 tokens per answer, 8 requests at a time, on one A100 GPU." },
+      short: { rows: [1.00, 1.00, 1.23, 1.34], cap: "Mixed prompts (articles, code, chat, math) with 128-token answers, 32 requests at a time, on one A100 GPU. Reading the prompt takes a larger share of the time here, and early exit doesn't shorten it." }
+    };
+    var names = [
+      ["vLLM", "every pass, every token"],
+      ["Our engine, early exit off", "every pass"],
+      ["Our engine, early exit", "lazy backfill"],
+      ["Early exit + speculation", "first-pass drafts"]
+    ];
+    var colors = ["var(--base)", "var(--base)", "var(--ours)", "var(--ours-2)"];
+    var box = document.getElementById("speedBars"), cap = document.getElementById("speedCap");
+    var fills = [], vals = [];
+    var MAX = 2.75;
+    names.forEach(function (n, i) {
+      var row = el("div", "bar-row"), lab = el("div", "lab");
+      var left = el("span"); left.appendChild(document.createTextNode(n[0] + " ")); left.appendChild(el("span", "note", "· " + n[1]));
+      var v = el("span", "val"); lab.appendChild(left); lab.appendChild(v);
+      var tr = el("div", "track"), f = el("div", "fill"); f.style.background = colors[i];
+      var ref = el("div", "ref"); ref.style.left = (100 / MAX) + "%";
+      tr.appendChild(f); tr.appendChild(ref); row.appendChild(lab); row.appendChild(tr); box.appendChild(row);
+      fills.push(f); vals.push(v);
+    });
+    box.appendChild(el("div", "axis-note", "Dashed line: vLLM's speed (1.00×). Bars span 0 to 2.75×."));
+    function show(k) {
+      data[k].rows.forEach(function (x, i) { fills[i].style.width = (x / MAX * 100) + "%"; vals[i].textContent = x.toFixed(2) + "×"; });
+      cap.textContent = data[k].cap;
+      document.getElementById("wLong").setAttribute("aria-pressed", k === "long");
+      document.getElementById("wShort").setAttribute("aria-pressed", k === "short");
+    }
+    document.getElementById("wLong").addEventListener("click", function () { show("long"); });
+    document.getElementById("wShort").addEventListener("click", function () { show("short"); });
+    show("long");
+  })();
+
+  // ---- Speculation grid ----
+  (function spec() {
+    var S = 7, positions = [10, 11, 12, 13, 14, 15, 16];
+    var cells = {};
+    function put(p, s, r) { cells[p + ":" + s] = r; }
+    for (var s = 1; s <= S; s++) put(9 + s, s, 1);
+    [[10, 11], [12, 13], [14, 15]].forEach(function (w, wi) {
+      var start = 3 + 2 * wi;
+      for (var k = 0; k < 3; k++) { var st = start + k; if (st > S) break; put(w[0], st, 2 + k); put(w[1], st, 2 + k); }
+    });
+    var g = document.getElementById("specGrid");
+    g.style.gridTemplateColumns = "auto repeat(" + S + ", minmax(52px, 1fr))";
+    g.appendChild(el("div", "rl", ""));
+    for (var c = 1; c <= S; c++) g.appendChild(el("div", "cl", "step " + c));
+    positions.forEach(function (p) {
+      g.appendChild(el("div", "rl", "position " + p));
+      for (var s2 = 1; s2 <= S; s2++) {
+        var r = cells[p + ":" + s2];
+        g.appendChild(r ? el("div", "cell d" + r, "pass " + r) : el("div", "cell blank"));
+      }
+    });
+    g.appendChild(el("div", "rl", "released"));
+    for (var s3 = 1; s3 <= S; s3++) {
+      var t = s3 === 5 ? "✓ 10, 11" : s3 === 7 ? "✓ 12, 13" : "";
+      g.appendChild(el("div", "out", t));
+    }
+  })();
+
+  // ---- Lazy backfill stepper ----
+  (function stepper() {
+    var E = [4, 2, 2, 4, 1, 3, 4, 1], N = E.length;
+    var steps = [];
+    for (var t = 0; t < N; t++) for (var r = 1; r <= E[t]; r++) steps.push({ t: t, r: r });
+    var g = document.getElementById("stepGrid");
+    var small = window.matchMedia && window.matchMedia("(max-width: 520px)").matches;
+    g.style.gridTemplateColumns = "auto repeat(" + N + ", " + (small ? "26px" : "40px") + ")";
+    var cellEl = {};
+    for (var rr = R; rr >= 1; rr--) {
+      g.appendChild(el("div", "rl", "pass " + rr));
+      for (var p = 0; p < N; p++) { var c = el("div", "cell"); cellEl[p + ":" + rr] = c; g.appendChild(c); }
+    }
+    g.appendChild(el("div", "rl", small ? "pos." : "position"));
+    for (var q = 0; q < N; q++) g.appendChild(el("div", "cl", String(q + 1)));
+
+    function list(a) { a = a.map(function (x) { return x + 1; }); return a.length === 1 ? "position " + a[0] : "positions " + a.slice(0, -1).join(", ") + " and " + a[a.length - 1]; }
+
+    function simulate(k) {
+      var st = [], paidTotal = 0, last = null;
+      for (var i = 0; i < N; i++) { st.push([]); for (var j = 0; j <= R; j++) st[i].push("empty"); }
+      for (var s = 0; s < k; s++) {
+        var cur = steps[s], paying = [];
+        st[cur.t][cur.r] = "done";
+        for (var pp = 0; pp < cur.t; pp++) if (st[pp][cur.r] === "hole") { st[pp][cur.r] = "paid"; paying.push(pp); }
+        paidTotal += paying.length;
+        var exits = cur.r === E[cur.t];
+        if (exits) for (var jj = cur.r + 1; jj <= R; jj++) st[cur.t][jj] = "hole";
+        last = { t: cur.t, r: cur.r, paying: paying, exits: exits };
+      }
+      return { st: st, paid: paidTotal, last: last };
+    }
+
+    var k = steps.length, timer = null;
+    function render() {
+      var sim = simulate(k), final = k === steps.length;
+      for (var p = 0; p < N; p++) for (var r = 1; r <= R; r++) {
+        var s = sim.st[p][r], cls = "cell";
+        if (s === "done") cls += " d" + r;
+        else if (s === "paid") cls += " paid";
+        else if (s === "hole") cls += final ? " never" : " hole";
+        if (!final && sim.last) {
+          if (sim.last.t === p && sim.last.r === r) cls += " now";
+          if (sim.last.r === r && sim.last.paying.indexOf(p) >= 0) cls += " paying";
+        }
+        cellEl[p + ":" + r].className = cls;
+      }
+      document.getElementById("sStep").innerHTML = k + " <small>of " + steps.length + "</small>";
+      document.getElementById("sPaid").textContent = sim.paid;
+      var rowsEl = document.getElementById("sRows"), narr = document.getElementById("narr");
+      if (final) {
+        rowsEl.innerHTML = "&ndash;";
+        narr.textContent = "Done: 21 steps instead of 32. Eight missing entries were filled in exactly when a later position needed them, riding along in steps that ran anyway. Three were never needed, because no later position went that deep.";
+      } else if (!sim.last) {
+        rowsEl.innerHTML = "&ndash;";
+        narr.textContent = "An empty cache. Each step runs one pass of the current position.";
+      } else {
+        var L = sim.last, txt = "Position " + (L.t + 1) + " runs pass " + L.r + ".";
+        rowsEl.innerHTML = (1 + L.paying.length) + (L.paying.length ? " <small>1 + " + L.paying.length + " owed</small>" : "");
+        if (L.paying.length) txt += " " + list(L.paying).replace(/^p/, "P") + (L.paying.length > 1 ? " never ran" : " never ran") + " pass " + L.r + ", so " + (L.paying.length > 1 ? "their" : "its") + " entries are computed now, in the same step.";
+        if (L.exits && L.r < R) txt += " Its exit gate fires: it stops here, and its pass" + (L.r + 1 < R ? "es " + (L.r + 1) + " to " + R + " become holes." : " " + R + " becomes a hole.");
+        else if (L.exits) txt += " That was its last pass.";
+        narr.textContent = txt;
+      }
+      document.getElementById("bPlay").textContent = timer ? "Pause" : (final ? "Play from the start" : "Play");
+    }
+    function stop() { if (timer) { clearInterval(timer); timer = null; } }
+    function tick() { if (k < steps.length) { k++; } if (k >= steps.length) stop(); render(); }
+    document.getElementById("bPlay").addEventListener("click", function () {
+      if (timer) { stop(); render(); return; }
+      if (k >= steps.length) k = 0;
+      timer = setInterval(tick, 750); render();
+    });
+    document.getElementById("bStep").addEventListener("click", function () { stop(); if (k >= steps.length) k = 0; tick(); });
+    document.getElementById("bEnd").addEventListener("click", function () { stop(); k = steps.length; render(); });
+    render();
+  })();
+
+  // ---- SVG chart helpers ----
+  var NS = "http://www.w3.org/2000/svg";
+  function svgEl(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var a in attrs) e.setAttribute(a, attrs[a]); if (text != null) e.textContent = text; return e; }
+  function makeTip(host) { var t = el("div", "tip"); host.appendChild(t); return t; }
+  function responsive(host, draw) {
+    var w = 0;
+    function go() { var nw = Math.round(host.clientWidth); if (nw && nw !== w) { w = nw; draw(w); } }
+    if (window.ResizeObserver) new ResizeObserver(go).observe(host); else window.addEventListener("resize", go);
+    go();
+  }
+
+  // ---- Rows vs time chart ----
+  (function rowsChart() {
+    var host = document.getElementById("rowsChart");
+    var data = [[32, 10.36], [40, 9.89], [48, 10.05], [64, 10.15], [96, 11.10], [160, 14.10], [288, 22.76]];
+    responsive(host, function (W) {
+      host.innerHTML = ""; var tip = makeTip(host);
+      var narrow = W < 520, H = narrow ? 260 : 300, m = { l: 40, r: 14, t: 16, b: 46 };
+      var iw = W - m.l - m.r, ih = H - m.t - m.b;
+      var lx0 = Math.log2(28), lx1 = Math.log2(300);
+      function x(v) { return m.l + (Math.log2(v) - lx0) / (lx1 - lx0) * iw; }
+      function y(v) { return m.t + ih - v / 25 * ih; }
+      var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, width: W, height: H, role: "img", "aria-label": "Step time stays near 10 to 11 milliseconds from 32 to 96 rows, then rises to 14 ms at 160 rows and 23 ms at 288 rows." });
+      svg.appendChild(svgEl("rect", { "class": "band", x: x(32), y: m.t, width: x(96) - x(32), height: ih }));
+      var gg = svgEl("g", { "class": "grid" });
+      [0, 5, 10, 15, 20, 25].forEach(function (v) {
+        gg.appendChild(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v) }));
+        svg.appendChild(svgEl("text", { "class": "tick", x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, v));
+      });
+      svg.insertBefore(gg, svg.firstChild.nextSibling);
+      var xt = narrow ? [32, 64, 96, 160, 288] : [32, 48, 64, 96, 160, 288];
+      xt.forEach(function (v) { svg.appendChild(svgEl("text", { "class": "tick", x: x(v), y: H - m.b + 18, "text-anchor": "middle" }, v)); });
+      svg.appendChild(svgEl("text", { "class": "axlab", x: m.l + iw / 2, y: H - 6, "text-anchor": "middle" }, "rows in the step"));
+      svg.appendChild(svgEl("text", { "class": "ann2", x: x(32) + 8, y: m.t + 18 }, "room for extra rows"));
+      var d = data.map(function (p, i) { return (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1); }).join(" ");
+      svg.appendChild(svgEl("path", { "class": "ln", d: d, stroke: "var(--ours)" }));
+      // annotation: 32 -> 96
+      var ay = y(11.1) - 26;
+      svg.appendChild(svgEl("text", { "class": "ann", x: x(96), y: ay, "text-anchor": narrow ? "end" : "middle" }, narrow ? "3× rows, +7% time" : "3× the rows, 7% more time"));
+      svg.appendChild(svgEl("text", { "class": "ann2", x: x(288), y: y(11), "text-anchor": "end" }, "the bus is full"));
+      data.forEach(function (p) {
+        var cx = x(p[0]), cy = y(p[1]);
+        svg.appendChild(svgEl("circle", { "class": "dot", cx: cx, cy: cy, r: 5, fill: "var(--ours)" }));
+        var hit = svgEl("circle", { cx: cx, cy: cy, r: 16, fill: "transparent", tabindex: 0 });
+        function on() { tip.innerHTML = "<b>" + p[0] + " rows</b> · " + p[1].toFixed(1) + " ms per step"; tip.style.left = cx + "px"; tip.style.top = cy + "px"; tip.classList.add("on"); }
+        function off() { tip.classList.remove("on"); }
+        hit.addEventListener("pointerenter", on); hit.addEventListener("pointerleave", off); hit.addEventListener("focus", on); hit.addEventListener("blur", off);
+        svg.appendChild(hit);
+      });
+      host.appendChild(svg);
+    });
+  })();
+
+  // ---- Latency under load chart ----
+  (function latChart() {
+    var host = document.getElementById("latChart");
+    var xs = [0.3, 0.5, 0.6, 0.7];
+    var series = [
+      { name: "vLLM", c: "var(--base)", v: [11.20, 20.61, 33.50, 41.61] },
+      { name: "Early exit", c: "var(--ours)", v: [6.86, 8.00, 9.61, 16.92] }
+    ];
+    responsive(host, function (W) {
+      host.innerHTML = ""; var tip = makeTip(host);
+      var narrow = W < 520, H = narrow ? 270 : 310, m = { l: 40, r: narrow ? 78 : 96, t: 16, b: 46 };
+      var iw = W - m.l - m.r, ih = H - m.t - m.b;
+      function x(v) { return m.l + (v - 0.25) / 0.5 * iw; }
+      function y(v) { return m.t + ih - v / 45 * ih; }
+      var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, width: W, height: H, role: "img", "aria-label": "Median latency versus request rate. vLLM rises from 11 to 42 seconds between 0.3 and 0.7 requests per second; early exit rises from 7 to 17 seconds." });
+      var gg = svgEl("g", { "class": "grid" }); svg.appendChild(gg);
+      [0, 10, 20, 30, 40].forEach(function (v) {
+        gg.appendChild(svgEl("line", { x1: m.l, x2: m.l + iw, y1: y(v), y2: y(v) }));
+        svg.appendChild(svgEl("text", { "class": "tick", x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, v + "s"));
+      });
+      [0.3, 0.4, 0.5, 0.6, 0.7].forEach(function (v) { svg.appendChild(svgEl("text", { "class": "tick", x: x(v), y: H - m.b + 18, "text-anchor": "middle" }, v.toFixed(1))); });
+      svg.appendChild(svgEl("text", { "class": "axlab", x: m.l + iw / 2, y: H - 6, "text-anchor": "middle" }, "requests arriving per second"));
+      var cross = svgEl("line", { "class": "cross", x1: 0, x2: 0, y1: m.t, y2: m.t + ih, visibility: "hidden" }); svg.appendChild(cross);
+      series.forEach(function (s) {
+        var d = s.v.map(function (v, i) { return (i ? "L" : "M") + x(xs[i]).toFixed(1) + " " + y(v).toFixed(1); }).join(" ");
+        svg.appendChild(svgEl("path", { "class": "ln", d: d, stroke: s.c }));
+        s.v.forEach(function (v, i) { svg.appendChild(svgEl("circle", { "class": "dot", cx: x(xs[i]), cy: y(v), r: 5, fill: s.c })); });
+        var lv = s.v[s.v.length - 1];
+        svg.appendChild(svgEl("text", { "class": "ann", x: x(0.7) + 10, y: y(lv) + 4 }, s.name));
+      });
+      // static callout at 0.5 req/s
+      svg.appendChild(svgEl("text", { "class": "ann2", x: x(0.5) - 8, y: y(20.61) - 4, "text-anchor": "end" }, "20.6 s"));
+      svg.appendChild(svgEl("text", { "class": "ann2", x: x(0.5) + 2, y: y(8.0) + 22, "text-anchor": "middle" }, "8.0 s"));
+      var hit = svgEl("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent" });
+      function move(ev) {
+        var r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * (W / r.width);
+        var bi = 0, bd = 1e9; xs.forEach(function (v, i) { var dd = Math.abs(x(v) - px); if (dd < bd) { bd = dd; bi = i; } });
+        var cx = x(xs[bi]); cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.setAttribute("visibility", "visible");
+        tip.innerHTML = "<b>" + xs[bi].toFixed(1) + " requests/s</b><br>vLLM " + series[0].v[bi].toFixed(1) + " s · early exit " + series[1].v[bi].toFixed(1) + " s";
+        tip.style.left = Math.min(Math.max(cx, 90), W - 90) + "px"; tip.style.top = y(series[0].v[bi]) + "px"; tip.classList.add("on");
+      }
+      function off() { cross.setAttribute("visibility", "hidden"); tip.classList.remove("on"); }
+      hit.addEventListener("pointermove", move); hit.addEventListener("pointerdown", move); hit.addEventListener("pointerleave", off);
+      svg.appendChild(hit);
+      host.appendChild(svg);
+    });
+  })();
+})();
+</script>
+
+</body>
+</html>
